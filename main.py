@@ -1,5 +1,7 @@
+import json
 import logging
-from typing import List, Optional
+import random
+from typing import List, Optional, Set
 from playwright.sync_api import sync_playwright, Page
 from dataclasses import dataclass, asdict
 import pandas as pd
@@ -7,6 +9,17 @@ import argparse
 import platform
 import time
 import os
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+]
+
+
+def human_pause(lo: float = 1.5, hi: float = 3.5) -> None:
+    time.sleep(random.uniform(lo, hi))
 
 @dataclass
 class Place:
@@ -112,30 +125,41 @@ def scrape_places(search_for: str, total: int) -> List[Place]:
     setup_logging()
     places: List[Place] = []
     with sync_playwright() as p:
+        launch_kwargs = {"headless": False, "slow_mo": random.randint(80, 180)}
         if platform.system() == "Windows":
-            browser_path = r"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-            browser = p.chromium.launch(executable_path=browser_path, headless=False)
-        else:
-            browser = p.chromium.launch(headless=False)
-        page = browser.new_page()
+            launch_kwargs["executable_path"] = r"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        browser = p.chromium.launch(**launch_kwargs)
+        ctx = browser.new_context(
+            user_agent=random.choice(USER_AGENTS),
+            viewport={"width": random.choice([1280, 1366, 1440, 1536]), "height": random.choice([720, 800, 900])},
+            locale="en-US",
+        )
+        page = ctx.new_page()
         try:
             page.goto("https://www.google.com/maps/@32.9817464,70.1930781,3.67z?", timeout=60000)
-            page.wait_for_timeout(1000)
+            human_pause(2.0, 4.0)
             page.locator("//form[contains(@jsaction,'searchboxFormSubmit')]//input[@name='q']").fill(search_for)
+            human_pause(0.5, 1.5)
             page.keyboard.press("Enter")
             page.wait_for_selector('//a[contains(@href, "https://www.google.com/maps/place")]')
             page.hover('//a[contains(@href, "https://www.google.com/maps/place")]')
             previously_counted = 0
+            stagnant_rounds = 0
             while True:
-                page.mouse.wheel(0, 10000)
+                page.mouse.wheel(0, random.randint(6000, 12000))
+                human_pause(1.5, 3.5)
                 page.wait_for_selector('//a[contains(@href, "https://www.google.com/maps/place")]')
                 found = page.locator('//a[contains(@href, "https://www.google.com/maps/place")]').count()
                 logging.info(f"Currently Found: {found}")
                 if found >= total:
                     break
                 if found == previously_counted:
-                    logging.info("Arrived at all available")
-                    break
+                    stagnant_rounds += 1
+                    if stagnant_rounds >= 3:
+                        logging.info("Arrived at all available")
+                        break
+                else:
+                    stagnant_rounds = 0
                 previously_counted = found
             listings = page.locator('//a[contains(@href, "https://www.google.com/maps/place")]').all()[:total]
             listings = [listing.locator("xpath=..") for listing in listings]
@@ -144,20 +168,65 @@ def scrape_places(search_for: str, total: int) -> List[Place]:
                 try:
                     listing.click()
                     page.wait_for_selector('//div[@class="TIHn2 "]//h1[@class="DUwDvf lfPIob"]', timeout=10000)
-                    time.sleep(1.5)  # Give time for details to load
+                    human_pause(1.8, 4.2)
                     place = extract_place(page)
                     if place.name:
                         places.append(place)
                     else:
                         logging.warning(f"No name found for listing {idx+1}, skipping.")
+                    if idx > 0 and idx % 15 == 0:
+                        cool = random.uniform(8.0, 15.0)
+                        logging.info(f"Cooling down {cool:.1f}s to avoid block")
+                        time.sleep(cool)
                 except Exception as e:
                     logging.warning(f"Failed to extract listing {idx+1}: {e}")
         finally:
             browser.close()
     return places
 
-def save_places_to_csv(places: List[Place], output_path: str = "result.csv", append: bool = False):
-    df = pd.DataFrame([asdict(place) for place in places])
+def place_key(p: Place) -> str:
+    phone = (p.phone_number or "").strip()
+    if phone:
+        return "phone:" + "".join(ch for ch in phone if ch.isdigit())
+    return f"na:{p.name.strip().lower()}|{p.address.strip().lower()}"
+
+
+def load_seen(path: Optional[str]) -> Set[str]:
+    if not path or not os.path.isfile(path):
+        return set()
+    try:
+        with open(path) as f:
+            return set(json.load(f))
+    except Exception as e:
+        logging.warning(f"Failed to load seen file {path}: {e}")
+        return set()
+
+
+def save_seen(path: Optional[str], seen: Set[str]) -> None:
+    if not path:
+        return
+    with open(path, "w") as f:
+        json.dump(sorted(seen), f)
+
+
+def save_places_to_csv(
+    places: List[Place],
+    output_path: str = "result.csv",
+    append: bool = False,
+    seen_path: Optional[str] = None,
+):
+    seen = load_seen(seen_path)
+    fresh = []
+    for p in places:
+        k = place_key(p)
+        if k in seen:
+            continue
+        seen.add(k)
+        fresh.append(p)
+    skipped = len(places) - len(fresh)
+    if skipped:
+        logging.info(f"Skipped {skipped} duplicate(s) from seen cache")
+    df = pd.DataFrame([asdict(place) for place in fresh])
     if not df.empty:
         for column in df.columns:
             if df[column].nunique() == 1:
@@ -166,9 +235,11 @@ def save_places_to_csv(places: List[Place], output_path: str = "result.csv", app
         mode = "a" if append else "w"
         header = not (append and file_exists)
         df.to_csv(output_path, index=False, mode=mode, header=header)
-        logging.info(f"Saved {len(df)} places to {output_path} (append={append})")
+        logging.info(f"Saved {len(df)} new places to {output_path} (append={append})")
+        save_seen(seen_path, seen)
     else:
-        logging.warning("No data to save. DataFrame is empty.")
+        logging.warning("No new data to save.")
+        save_seen(seen_path, seen)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -176,13 +247,14 @@ def main():
     parser.add_argument("-t", "--total", type=int, help="Total number of results to scrape")
     parser.add_argument("-o", "--output", type=str, default="result.csv", help="Output CSV file path")
     parser.add_argument("--append", action="store_true", help="Append results to the output file instead of overwriting")
+    parser.add_argument("--seen-file", type=str, default=None, help="JSON cache of seen listing keys to skip duplicates across runs")
     args = parser.parse_args()
     search_for = args.search or "turkish stores in toronto Canada"
     total = args.total or 1
     output_path = args.output
     append = args.append
     places = scrape_places(search_for, total)
-    save_places_to_csv(places, output_path, append=append)
+    save_places_to_csv(places, output_path, append=append, seen_path=args.seen_file)
 
 if __name__ == "__main__":
     main()

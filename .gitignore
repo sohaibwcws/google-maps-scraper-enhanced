@@ -1,5 +1,12 @@
+venv/
 __pycache__/
 *.pyc
+.DS_Store
 result.csv
-output.csv
-playwright/.cache/ 
+result_with_emails.csv
+master.csv
+master_with_emails.csv
+seen.json
+test_houston.txt
+areas.txt
+us_zips.json
